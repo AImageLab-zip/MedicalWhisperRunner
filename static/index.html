@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Live Whisper</title>
+<style>
+  body { font-family: sans-serif; max-width: 700px; margin: 40px auto; padding: 0 16px; }
+  #status { color: #666; margin-bottom: 12px; }
+  #transcript { white-space: pre-wrap; line-height: 1.5; font-size: 1.1rem; border: 1px solid #ccc;
+                border-radius: 6px; padding: 12px; min-height: 200px; }
+  .partial { color: #888; }
+  button { font-size: 1rem; padding: 8px 16px; margin-right: 8px; }
+  #lang-select { margin-bottom: 20px; max-width: 340px; }
+  #lang-select input[type=range] { width: 100%; }
+  #lang-labels { display: flex; justify-content: space-between; font-size: 0.85rem; color: #666; margin-top: 4px; }
+  #lang-labels span { cursor: default; }
+  #lang-labels span.active { color: #2563eb; font-weight: bold; }
+  #lang-select input:disabled { opacity: 0.6; }
+</style>
+</head>
+<body>
+  <h1>Live Whisper transcription</h1>
+  <div id="lang-select">
+    <input type="range" id="lang-slider" min="0" max="4" step="1" value="0">
+    <div id="lang-labels">
+      <span data-lang="it">Italiano</span>
+      <span data-lang="en">English</span>
+      <span data-lang="es">Español</span>
+      <span data-lang="fr">Français</span>
+      <span data-lang="de">Deutsch</span>
+    </div>
+  </div>
+  <div id="token-field" style="margin-bottom: 20px;">
+    <label for="api-token">API token</label><br>
+    <input type="password" id="api-token" placeholder="paste the WHISPER_API_TOKEN value"
+           style="width: 100%; box-sizing: border-box; padding: 6px; margin-top: 4px;">
+  </div>
+  <div id="status">idle</div>
+  <button id="start">Start</button>
+  <button id="stop" disabled>Stop</button>
+  <div id="transcript"></div>
+
+<script>
+// The transcription API runs on its own port, separate from this page's port.
+const API_PORT = 8000;
+
+const startBtn = document.getElementById('start');
+const stopBtn = document.getElementById('stop');
+const statusEl = document.getElementById('status');
+const transcriptEl = document.getElementById('transcript');
+const langSlider = document.getElementById('lang-slider');
+const langLabels = document.querySelectorAll('#lang-labels span');
+const tokenInput = document.getElementById('api-token');
+const LANGS = ['it', 'en', 'es', 'fr', 'de'];
+
+let ws, audioCtx, source, processor, stream;
+let finalText = '';
+let selectedLang = LANGS[0];
+
+// Kept only in this browser's localStorage, never sent anywhere but the API's own /ws.
+tokenInput.value = localStorage.getItem('whisper_api_token') || '';
+tokenInput.oninput = () => localStorage.setItem('whisper_api_token', tokenInput.value);
+
+function updateLangLabels() {
+  selectedLang = LANGS[langSlider.value];
+  langLabels.forEach((el, i) => el.classList.toggle('active', i == langSlider.value));
+}
+langSlider.oninput = updateLangLabels;
+updateLangLabels();
+
+function downsampleTo16k(input, inputRate) {
+  if (inputRate === 16000) return input;
+  const ratio = inputRate / 16000;
+  const outLength = Math.round(input.length / ratio);
+  const output = new Float32Array(outLength);
+  for (let i = 0; i < outLength; i++) {
+    const srcIndex = i * ratio;
+    const i0 = Math.floor(srcIndex);
+    const i1 = Math.min(i0 + 1, input.length - 1);
+    const frac = srcIndex - i0;
+    output[i] = input[i0] * (1 - frac) + input[i1] * frac;
+  }
+  return output;
+}
+
+function floatTo16BitPCM(float32) {
+  const out = new Int16Array(float32.length);
+  for (let i = 0; i < float32.length; i++) {
+    const s = Math.max(-1, Math.min(1, float32[i]));
+    out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return out;
+}
+
+async function start() {
+  // Created synchronously in the click handler (not inside an async callback) and
+  // explicitly resumed, since some browsers leave AudioContext suspended — and
+  // onaudioprocess silently never fires — if it's created outside the user-gesture
+  // call stack.
+  audioCtx = new AudioContext();
+  await audioCtx.resume();
+
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const token = encodeURIComponent(tokenInput.value);
+  ws = new WebSocket(`${proto}://${location.hostname}:${API_PORT}/ws?lang=${selectedLang}&token=${token}`);
+  ws.binaryType = 'arraybuffer';
+  langSlider.disabled = true;
+  tokenInput.disabled = true;
+
+  ws.onopen = async () => {
+    statusEl.textContent = 'connected, requesting mic...';
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    source = audioCtx.createMediaStreamSource(stream);
+    processor = audioCtx.createScriptProcessor(4096, 1, 1);
+
+    let chunksSent = 0;
+    processor.onaudioprocess = (e) => {
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const input = e.inputBuffer.getChannelData(0);
+      const down = downsampleTo16k(input, audioCtx.sampleRate);
+      const pcm16 = floatTo16BitPCM(down);
+      ws.send(pcm16.buffer);
+      chunksSent++;
+      statusEl.textContent = `listening... (${chunksSent} chunks sent)`;
+    };
+
+    source.connect(processor);
+    processor.connect(audioCtx.destination);
+    statusEl.textContent = 'listening...';
+  };
+
+  ws.onmessage = (event) => {
+    const msg = JSON.parse(event.data);
+    if (msg.type === 'final') {
+      finalText = msg.text;
+      transcriptEl.innerHTML = escapeHtml(finalText);
+    } else if (msg.type === 'partial') {
+      transcriptEl.innerHTML = escapeHtml(finalText) +
+        `<span class="partial"> ${escapeHtml(msg.text.slice(finalText.length))}</span>`;
+    }
+  };
+
+  ws.onclose = (event) => {
+    statusEl.textContent = event.code === 1008 ? 'rejected: invalid API token' : 'disconnected';
+    tokenInput.disabled = false;
+  };
+  ws.onerror = () => { statusEl.textContent = 'error'; };
+
+  startBtn.disabled = true;
+  stopBtn.disabled = false;
+}
+
+function stop() {
+  if (processor) processor.disconnect();
+  if (source) source.disconnect();
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (audioCtx) audioCtx.close();
+  if (ws) ws.close();
+  statusEl.textContent = 'idle';
+  startBtn.disabled = false;
+  stopBtn.disabled = true;
+  langSlider.disabled = false;
+  tokenInput.disabled = false;
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+startBtn.onclick = start;
+stopBtn.onclick = stop;
+</script>
+</body>
+</html>

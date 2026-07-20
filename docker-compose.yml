@@ -1,0 +1,41 @@
+services:
+  api:
+    build: .
+    image: whisper-live:latest
+    profiles: ["api"]
+    command: >
+      uvicorn server:app --host 0.0.0.0 --port 8000
+      --ssl-keyfile certs/key.pem --ssl-certfile certs/cert.pem
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./models:/app/models:ro
+      - ./certs:/app/certs:ro
+    environment:
+      WHISPER_MODEL: ${WHISPER_MODEL:-models/medical-whisper-large-v3-ct2}
+      WHISPER_DEVICE: ${WHISPER_DEVICE:-cuda}
+      WHISPER_COMPUTE: ${WHISPER_COMPUTE:-float32}
+      WHISPER_DEVICE_INDEX: ${WHISPER_DEVICE_INDEX:-0,1,2}
+      WHISPER_NUM_WORKERS: ${WHISPER_NUM_WORKERS:-4}
+      WHISPER_API_TOKEN: ${WHISPER_API_TOKEN:?set WHISPER_API_TOKEN in the environment or a .env file}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  web:
+    build: .
+    image: whisper-live:latest
+    profiles: ["web"]
+    command: >
+      uvicorn webserver:app --host 0.0.0.0 --port 8080
+      --ssl-keyfile certs/key.pem --ssl-certfile certs/cert.pem
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./certs:/app/certs:ro
+    restart: unless-stopped
