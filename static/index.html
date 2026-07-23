@@ -41,8 +41,9 @@
   <div id="transcript"></div>
 
 <script>
-// The transcription API runs on its own port, separate from this page's port.
-const API_PORT = 8000;
+// The transcription API runs on its own port, separate from this page's port —
+// match .env's API_PORT (docker-compose.yml / bare `uv run uvicorn --port`).
+const API_PORT = 9097;
 
 const startBtn = document.getElementById('start');
 const stopBtn = document.getElementById('stop');
@@ -57,8 +58,13 @@ let ws, audioCtx, source, processor, stream;
 let finalText = '';
 let selectedLang = LANGS[0];
 
-// Kept only in this browser's localStorage, never sent anywhere but the API's own /ws.
-tokenInput.value = localStorage.getItem('whisper_api_token') || '';
+// webserver.py substitutes this with WHISPER_API_TOKEN at request time, so the
+// field is prefilled without needing it pasted in manually. localStorage still
+// wins if the user has typed a different value in before (e.g. pointing this page
+// at a different API instance) — kept only in this browser, never sent anywhere
+// but the API's own /ws.
+const SERVER_TOKEN = "__WHISPER_API_TOKEN__";
+tokenInput.value = localStorage.getItem('whisper_api_token') || SERVER_TOKEN;
 tokenInput.oninput = () => localStorage.setItem('whisper_api_token', tokenInput.value);
 
 function updateLangLabels() {

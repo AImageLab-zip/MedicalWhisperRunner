@@ -1,10 +1,12 @@
 import asyncio
 import os
 import secrets
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
+import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, status
 from faster_whisper import WhisperModel
@@ -37,7 +39,7 @@ def token_is_valid(token: str) -> bool:
 # models/medical-whisper-large-v3-ct2 — see README for the conversion steps.
 MODEL_SIZE = os.environ.get("WHISPER_MODEL", "models/medical-whisper-large-v3-ct2")
 DEVICE = os.environ.get("WHISPER_DEVICE", "cuda")
-COMPUTE_TYPE = os.environ.get("WHISPER_COMPUTE", "int8")
+COMPUTE_TYPE = os.environ.get("WHISPER_COMPUTE", "float16")
 # Comma-separated GPU indices to replicate the model across. Defaults to all 3 GPUs on
 # this box so the model runs at full available capacity out of the box — CTranslate2
 # does NOT spread across GPUs unless told to via device_index.
@@ -46,9 +48,8 @@ DEVICE_INDEX = [int(i) for i in os.environ.get("WHISPER_DEVICE_INDEX", "0,1,2").
 # inference via internal worker threads that share the same loaded weights, so
 # several connections' transcribe() calls can run on the GPU at once instead of
 # queuing behind each other. This is workers PER entry in DEVICE_INDEX, so total
-# concurrent capacity is roughly NUM_WORKERS * len(DEVICE_INDEX). 4/GPU measured at
-# ~9-9.7GB/11GB VRAM for this large-v3-sized model in float32 — near the practical
-# ceiling for this hardware without risking OOM.
+# concurrent capacity is roughly NUM_WORKERS * len(DEVICE_INDEX). Re-benchmark VRAM
+# headroom for this value on current hardware — see README "Concurrency notes".
 NUM_WORKERS = int(os.environ.get("WHISPER_NUM_WORKERS", "4"))
 
 SAMPLE_RATE = 16000
@@ -74,17 +75,81 @@ print("Model loaded.")
 # flight across all GPUs at once.
 gpu_executor = ThreadPoolExecutor(max_workers=NUM_WORKERS * len(DEVICE_INDEX))
 
+# Total concurrent transcribe() calls the GPU pool can run at once — see README
+# "Concurrency notes". Exposed via /load so clients (or a load balancer picking
+# between multiple instances of this server) can see how saturated this one is.
+TRANSCRIBE_CAPACITY = NUM_WORKERS * len(DEVICE_INDEX)
+
+_load_lock = threading.Lock()
+active_connections = 0
+active_transcriptions = 0
+
+# Separate port for /load so congestion/status can be polled independently of the
+# main API port (e.g. left reachable through a firewall/LB even if WS access to
+# port API_PORT is restricted). 0 disables the second listener entirely.
+STATUS_PORT = int(os.environ.get("WHISPER_STATUS_PORT", "8001"))
+CERT_FILE = os.environ.get("WHISPER_CERT_FILE", "certs/cert.pem")
+KEY_FILE = os.environ.get("WHISPER_KEY_FILE", "certs/key.pem")
+
 
 SUPPORTED_LANGUAGES = {"es", "it", "fr", "de", "en"}
 DEFAULT_LANGUAGE = "it"
 
 
 def run_transcribe(audio: np.ndarray, language: str) -> str:
-    segments, _ = model.transcribe(audio, beam_size=1, vad_filter=True, language=language)
-    return "".join(s.text for s in segments).strip()
+    global active_transcriptions
+    with _load_lock:
+        active_transcriptions += 1
+    try:
+        segments, _ = model.transcribe(audio, beam_size=1, vad_filter=True, language=language)
+        return "".join(s.text for s in segments).strip()
+    finally:
+        with _load_lock:
+            active_transcriptions -= 1
+
+
+def get_load() -> dict:
+    with _load_lock:
+        connections, transcriptions = active_connections, active_transcriptions
+    return {
+        "active_connections": connections,
+        "active_transcriptions": transcriptions,
+        "transcribe_capacity": TRANSCRIBE_CAPACITY,
+        "load_ratio": round(transcriptions / TRANSCRIBE_CAPACITY, 3),
+    }
 
 
 app = FastAPI()
+
+
+@app.get("/load")
+async def load():
+    return get_load()
+
+
+# Minimal second app, serving only /load on WHISPER_STATUS_PORT — shares the same
+# in-process counters as `app` above (this only works because both run in the same
+# process; it's not a separate replica).
+status_app = FastAPI()
+
+
+@status_app.get("/load")
+async def status_load():
+    return get_load()
+
+
+@app.on_event("startup")
+async def start_status_server():
+    if STATUS_PORT == 0:
+        return
+    config_kwargs = dict(app=status_app, host="0.0.0.0", port=STATUS_PORT, log_level="warning")
+    if os.path.exists(CERT_FILE) and os.path.exists(KEY_FILE):
+        config_kwargs["ssl_certfile"] = CERT_FILE
+        config_kwargs["ssl_keyfile"] = KEY_FILE
+    server = uvicorn.Server(uvicorn.Config(**config_kwargs))
+    asyncio.create_task(server.serve())
+    print(f"Status endpoint (/load) listening on port {STATUS_PORT}"
+          f"{' (TLS)' if 'ssl_certfile' in config_kwargs else ''}.")
 
 
 @app.websocket("/ws")
@@ -99,6 +164,10 @@ async def websocket_endpoint(ws: WebSocket):
     if language not in SUPPORTED_LANGUAGES:
         language = DEFAULT_LANGUAGE
     await ws.accept()
+
+    global active_connections
+    with _load_lock:
+        active_connections += 1
 
     buffer = np.zeros(0, dtype=np.float32)
     committed_text = ""
@@ -141,3 +210,6 @@ async def websocket_endpoint(ws: WebSocket):
 
     except WebSocketDisconnect:
         pass
+    finally:
+        with _load_lock:
+            active_connections -= 1

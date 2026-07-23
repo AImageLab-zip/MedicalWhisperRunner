@@ -1,0 +1,25 @@
+[project]
+name = "medical-whisper-runner"
+version = "0.1.0"
+description = "Real-time streaming speech-to-text server using faster-whisper, served over a WebSocket"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi",
+    "uvicorn[standard]",
+    "faster-whisper",
+    "numpy",
+    "python-dotenv",
+]
+
+[project.optional-dependencies]
+# Only needed once, to download/convert the medical fine-tune to CTranslate2 format
+# (see README "Model" section) — not required to just run the server.
+convert = [
+    "huggingface-hub",
+    "transformers",
+    "ctranslate2",
+    "torch",
+]
+
+[tool.uv]
+package = false
