@@ -216,7 +216,7 @@ async def load():
 def gateway_status() -> dict:
     job = state["job"]
     return {"detail": "transcription backend not ready", "ready": state["ready"],
-            "job_state": job.get("state"), "job_phase": job.get("phase"),
+            "job_state": job.get("state"), "job_phase": "serving" if state["ready"] else job.get("phase"),
             "job_reason": job.get("reason"), "gpu_type": job.get("gpu_type"),
             "node": job.get("node"), "error": state["error"]}
 
