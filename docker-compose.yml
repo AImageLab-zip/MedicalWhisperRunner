@@ -42,6 +42,7 @@ services:
       - ./certs:/app/certs:ro
     environment:
       WHISPER_API_TOKEN: ${WHISPER_API_TOKEN:?set WHISPER_API_TOKEN in the environment or a .env file}
+      API_PORT: ${API_PORT:-8000}
     restart: unless-stopped
 
   # --- proxy profile: behind the shared nginx-proxy + acme-companion stack -----
@@ -89,6 +90,7 @@ services:
     command: uvicorn webserver:app --host 0.0.0.0 --port 8080
     environment:
       WHISPER_API_TOKEN: ${WHISPER_API_TOKEN:?set WHISPER_API_TOKEN in the environment or a .env file}
+      API_PORT: ""   # same hostname as the page: no separate port
       VIRTUAL_HOST: ${PROXY_DOMAIN:-}
       VIRTUAL_PORT: 8080
       LETSENCRYPT_HOST: ${PROXY_DOMAIN:-}
