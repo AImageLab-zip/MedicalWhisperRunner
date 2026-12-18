@@ -21,5 +21,23 @@ convert = [
     "torch",
 ]
 
+# CUDA libraries CTranslate2 loads at run time, for a machine that has the NVIDIA
+# driver but no CUDA install (the cluster's Slurm nodes; see cluster/job.sh).
+# The Docker image does not need this: its base image ships them.
+gpu = [
+    "nvidia-cublas-cu12",
+    "nvidia-cudnn-cu12>=9,<10",
+]
+
+[dependency-groups]
+# All gateway.py needs (Dockerfile.gateway): no faster-whisper, no GPU.
+gateway = [
+    "fastapi",
+    "uvicorn[standard]",
+    "python-dotenv",
+]
+
 [tool.uv]
+# `convert` (torch, CUDA 13 libraries) and `gpu` are never installed together.
+conflicts = [[{ extra = "convert" }, { extra = "gpu" }]]
 package = false

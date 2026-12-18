@@ -8,3 +8,5 @@ certs/
 .env.example
 .git
 README.md
+deploy/
+run/

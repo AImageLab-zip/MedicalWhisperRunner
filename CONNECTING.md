@@ -21,6 +21,20 @@ it exists so status can be checked from somewhere that only has network access t
 that port, not `/ws` itself (e.g. a firewall rule that exposes status but not the
 GPU-consuming endpoint).
 
+### The lab instance
+
+`https://whisper.ing.unimore.it` is one hostname on the standard port, with a
+certificate browsers and clients already trust (skip section 3):
+
+```
+wss://whisper.ing.unimore.it/ws?token=<WHISPER_API_TOKEN>&lang=it
+https://whisper.ing.unimore.it/load
+```
+
+The model runs in a job on the lab cluster that is restarted when it dies.
+While it is not ready, `/load` answers `503` and `/ws` closes with code `1013`
+right after the handshake: wait and retry, for up to a couple of minutes.
+
 ## 1. Authentication
 
 `/ws` requires the shared-secret token from `.env`'s `WHISPER_API_TOKEN`, passed

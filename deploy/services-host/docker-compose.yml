@@ -1,0 +1,40 @@
+# The gateway on services-host.ing.unimore.it, behind the host's Traefik.
+# Run from this directory, with .env and ssh/ next to this file (see README,
+# "Running on the lab cluster").
+name: medical-whisper
+
+services:
+  gateway:
+    build:
+      context: ../..
+      dockerfile: Dockerfile.gateway
+    image: medical-whisper-gateway:latest
+    container_name: medical-whisper
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./ssh:/ssh:ro
+    networks:
+      - proxy-net
+    labels:
+      - "traefik.enable=true"
+      - "traefik.http.services.medical-whisper.loadbalancer.server.port=8080"
+
+      # /ws and /load: for programs. /ws asks for the API token, /load is public.
+      - "traefik.http.routers.medical-whisper-api.rule=Host(`${PUBLIC_HOSTNAME}`) && (Path(`/ws`) || Path(`/load`) || Path(`/status`))"
+      - "traefik.http.routers.medical-whisper-api.entrypoints=websecure"
+      - "traefik.http.routers.medical-whisper-api.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.medical-whisper-api.service=medical-whisper"
+
+      # The page hands the API token to whoever loads it, so it is behind the
+      # university login. Remove the middlewares line to make it public.
+      - "traefik.http.routers.medical-whisper.rule=Host(`${PUBLIC_HOSTNAME}`)"
+      - "traefik.http.routers.medical-whisper.entrypoints=websecure"
+      - "traefik.http.routers.medical-whisper.tls.certresolver=letsencrypt"
+      - "traefik.http.routers.medical-whisper.service=medical-whisper"
+      - "traefik.http.routers.medical-whisper.middlewares=shib-auth@file"
+
+networks:
+  proxy-net:
+    external: true

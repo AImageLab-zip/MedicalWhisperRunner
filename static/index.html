@@ -41,9 +41,11 @@
   <div id="transcript"></div>
 
 <script>
-// The transcription API runs on its own port, separate from this page's port —
-// match .env's API_PORT (docker-compose.yml / bare `uv run uvicorn --port`).
-const API_PORT = 9097;
+// Filled in by webserver.py with .env's API_PORT: the port the transcription API
+// listens on when it is separate from this page's. Empty when both are behind
+// one hostname (reverse proxy, or gateway.py): /ws is then on this same address.
+const API_PORT = "__WHISPER_API_PORT__";
+const API_HOST = API_PORT ? `${location.hostname}:${API_PORT}` : location.host;
 
 const startBtn = document.getElementById('start');
 const stopBtn = document.getElementById('stop');
@@ -108,7 +110,7 @@ async function start() {
 
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const token = encodeURIComponent(tokenInput.value);
-  ws = new WebSocket(`${proto}://${location.hostname}:${API_PORT}/ws?lang=${selectedLang}&token=${token}`);
+  ws = new WebSocket(`${proto}://${API_HOST}/ws?lang=${selectedLang}&token=${token}`);
   ws.binaryType = 'arraybuffer';
   langSlider.disabled = true;
   tokenInput.disabled = true;
@@ -147,7 +149,9 @@ async function start() {
   };
 
   ws.onclose = (event) => {
-    statusEl.textContent = event.code === 1008 ? 'rejected: invalid API token' : 'disconnected';
+    statusEl.textContent = event.code === 1008 ? 'rejected: invalid API token'
+      : event.code === 1013 ? 'the transcription backend is starting: try again in a minute'
+      : 'disconnected';
     tokenInput.disabled = false;
   };
   ws.onerror = () => { statusEl.textContent = 'error'; };

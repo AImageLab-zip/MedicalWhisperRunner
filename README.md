@@ -7,6 +7,18 @@ For a non-browser backend that wants to stream audio to this service
 programmatically (protocol details, auth, and how to pick between multiple
 instances by load), see [CONNECTING.md](CONNECTING.md).
 
+## Two ways to run it
+
+One repository, two parts; install the one the machine needs.
+
+| Where | What runs | Files |
+|---|---|---|
+| A GPU machine, everything on it | `server.py` + `webserver.py`, bare or with Docker | everything below from "How it works" on |
+| A web host without a GPU, GPU work on the lab Slurm cluster | `gateway.py` on the web host, `server.py` in a Slurm job | "Running on the lab cluster" |
+
+To a client the two are the same service: the page on `/`, the WebSocket on
+`/ws`, the load figures on `/load`.
+
 ## How it works
 
 - `server.py` — the transcription API. FastAPI app exposing `/ws`, a WebSocket per
@@ -16,8 +28,8 @@ instances by load), see [CONNECTING.md](CONNECTING.md).
 - `webserver.py` — just serves the static webpage (`static/index.html`) on its own port,
   separate from the API. Runs on port 8080.
 - `static/index.html` — captures mic audio in the browser, downsamples to 16kHz PCM16,
-  and streams it over a WebSocket to the API server's port (hardcoded in the page as
-  `API_PORT`, currently `8000` — change it there if you run the API on a different port).
+  and streams it over a WebSocket to the API server's port (`API_PORT` from `.env`,
+  default `8000`, which `webserver.py` writes into the page).
   Includes a language slider (Italian/English/Spanish/French/German) that's sent as
   `?lang=` on the WebSocket URL — the server transcribes in that fixed language for
   the whole session (no auto-detection; it was unreliable on short rolling windows).
@@ -151,9 +163,8 @@ localhost. If this box has a firewall (`ufw`, cloud security group, etc.), open
 ports 8000, 8080, and 8001 (see "Concurrency notes" for the third one) for whichever
 clients need access.
 
-If you serve the webpage on a different port than 8000, update `API_PORT` at the top
-of the `<script>` in `static/index.html` to match wherever `server.py` is actually
-running.
+If `server.py` runs on a port other than 8000, start `webserver.py` with `API_PORT`
+set to it (in `.env` or the environment): the page connects to that port.
 
 ## Running with Docker
 
@@ -281,13 +292,8 @@ them up via `docker-gen` and `acme-companion` issues/renews the cert automatical
 hostname (and optionally path), not by port, so both services share
 `PROXY_DOMAIN`. `api-proxy` sets `VIRTUAL_PATH=/ws,/load` so those two paths route
 to it; everything else (i.e. `/`, the static page) falls through to `web-proxy`'s
-catch-all. This **requires changing `static/index.html`**: `API_PORT` at the top of
-its `<script>` (currently `9097`, used to build
-`` `${proto}://${location.hostname}:${API_PORT}/ws?...` ``) needs to become just
-`${location.hostname}/ws?...` with no port, since there's no separate API port
-under this hostname anymore — port 443 (implicit) reaches both services, and the
-path is what distinguishes them. That edit hasn't been made in this checkout;
-do it before relying on this mode.
+catch-all. `web-proxy` runs with an empty `API_PORT`, so the page opens `/ws` on
+the address it was loaded from, with no separate port.
 
 Both `PROXY_DOMAIN` and `LETSENCRYPT_EMAIL` default to empty if unset, which
 leaves `VIRTUAL_HOST`/`LETSENCRYPT_HOST` empty too — `nginx-proxy` simply won't
@@ -295,13 +301,99 @@ create a vhost for a container in that state (no hard failure, just silently not
 proxied), so double-check `docker compose --profile proxy config` shows the
 hostname you expect before assuming it's live.
 
+## Running on the lab cluster
+
+The production setup: `https://whisper.ing.unimore.it` is served by
+`services-host`, which has no GPU; the model runs in a Slurm job on the lab
+cluster (`clusterino-login`), as the service account `whisper`.
+
+```
+browser / client ──https──> Traefik on services-host ──> gateway.py (container)
+                                                            │ ssh (key of the whisper account)
+                                                            ▼
+                                                    clusterino-login
+                                         whisperctl.py: squeue / sbatch
+                                                            │ ssh -L tunnel
+                                                            ▼
+                                         Slurm job "medical-whisper": server.py
+                                         one GPU, rtx2080ti or gtx1080ti only
+```
+
+- `gateway.py` serves the page and relays `/ws` and `/load` to the job. Every
+  few seconds it runs `cluster/whisperctl.py ensure` on the login node: if the
+  job is gone (crash, node reboot, `scancel`), it is submitted again. Open
+  sessions drop when the job dies; new ones get close code `1013` ("try again
+  later") until the model is loaded again, about a minute.
+- **GPU models.** The job asks Slurm for `--gres=gpu:rtx2080ti:1` or
+  `--gres=gpu:gtx1080ti:1`, whichever has a free card (order of preference in
+  `WHISPER_GPU_TYPES`), and never anything else: `whisperctl.py` refuses any
+  other type, and `server.py` checks the card it was actually given
+  (`WHISPER_ALLOWED_GPUS`) before loading the model. A job waiting for one model
+  while the other is free is moved to the free one.
+- **It is a Slurm job, not a Kubernetes pod**, because every GPU of the cluster
+  is handed to Slurm: a pod could only get one by taking it from Slurm for good,
+  or by using it behind Slurm's back. As a job, the GPU shows as busy in
+  `squeue` and the account needs no Kubernetes access.
+- **Nothing is installed on the cluster by hand.** The login and compute nodes
+  have no git or curl, so the gateway copies the cluster part (`server.py`,
+  `cluster/`, `pyproject.toml`, `uv.lock`, the `uv` binary and a `.env` with the
+  token) to `~/medical-whisper` there whenever it changed, and restarts the job
+  on the new revision. The job builds its Python environment with `uv` and, on
+  its first start only, downloads and converts the model (several minutes).
+  Deploying a new version is `docker compose up -d --build` on the web host.
+
+### Install on services-host
+
+```bash
+cd /srv/services/services/<service>/production
+git clone git@github.com:AImageLab-zip/MedicalWhisperRunner.git
+cd MedicalWhisperRunner/deploy/services-host
+cp .env.example .env            # set WHISPER_API_TOKEN
+mkdir -m 700 ssh
+ssh-keygen -t ed25519 -N '' -C medical-whisper-gateway -f ssh/id_ed25519
+ssh-keyscan -t ed25519 clusterino-login.ing.unimo.it > ssh/known_hosts   # compare with a known copy
+docker compose up -d --build
+```
+
+Add `ssh/id_ed25519.pub` to the `whisper` account in the lab LDAP
+(`~/lab-cluster/ldap/add-user.py whisper "Whisper service" <keys file>` on the
+cluster; the file must list every key the account keeps).
+
+Check it:
+
+```bash
+docker logs -f medical-whisper                    # job state changes, one line each
+curl -s https://whisper.ing.unimore.it/status     # gateway's view: job state, GPU type, node
+curl -s https://whisper.ing.unimore.it/load       # 503 until the model is loaded
+```
+
+On the cluster, as `whisper`: `squeue -u whisper`, logs in
+`~/medical-whisper/run/job-<id>.log`. To stop the service stop the container
+first (otherwise the job is submitted again), then
+`python3 ~/medical-whisper/cluster/whisperctl.py stop`.
+
+| Var (gateway `.env`) | Default | Meaning |
+|---|---|---|
+| `PUBLIC_HOSTNAME` | *(required)* | Hostname Traefik routes to the gateway. |
+| `WHISPER_API_TOKEN` | *(required)* | As everywhere else; also handed to the job. Changing it restarts the job. |
+| `CLUSTER_SSH` | *(required)* | `user@login-node` of the cluster. |
+| `CLUSTER_DIR` | `medical-whisper` | Directory under the remote home the cluster part is copied to. |
+| `WHISPER_GPU_TYPES` | `rtx2080ti,gtx1080ti` | Slurm GPU types to use, in order of preference. Only these two are accepted. |
+| `WHISPER_JOB_CPUS` / `WHISPER_JOB_MEM` | `4` / `16G` | Resources of the job. |
+| `WHISPER_NUM_WORKERS`, `WHISPER_MODEL`, `WHISPER_COMPUTE` | as below | Passed to `server.py` in the job. `WHISPER_COMPUTE` defaults to `auto` there: `float16` on the 2080 Ti, `float32` on the 1080 Ti. |
+
+The page is behind the university login (Shibboleth), because it hands the API
+token to whoever loads it; `/ws`, `/load` and `/status` are not, so programs
+connect with the token alone as before.
+
 ### Config via environment variables
 
 | Var | Default | Meaning |
 |---|---|---|
 | `WHISPER_MODEL` | `models/medical-whisper-large-v3-ct2` | Local CTranslate2 model path, or a stock size (`tiny`/`small`/`medium`/`large-v3`) to download from Hugging Face instead. |
 | `WHISPER_DEVICE` | `cuda` | `cuda` or `cpu`. |
-| `WHISPER_COMPUTE` | `float16` | CTranslate2 compute type. Current GPUs support float16 efficiently — see "Setup". Use `float32` only on older (Pascal-class) GPUs that don't. |
+| `WHISPER_COMPUTE` | `float16` | CTranslate2 compute type. Current GPUs support float16 efficiently — see "Setup". Use `float32` only on older (Pascal-class) GPUs that don't, or `auto` to have `server.py` pick between the two from the GPU's name. |
+| `WHISPER_ALLOWED_GPUS` | *(empty)* | Comma-separated GPU model names (substrings of what `nvidia-smi` prints, e.g. `GTX 1080 Ti,RTX 2080 Ti`). When set, `server.py` refuses to start on any other card. |
 | `WHISPER_DEVICE_INDEX` | `0,1,2` | Comma-separated GPU indices to replicate the model across — defaults to all 3 GPUs on this box. CTranslate2 does **not** spread across GPUs unless told to. |
 | `WHISPER_NUM_WORKERS` | `4` | Concurrent CTranslate2 inference workers **per GPU** in `WHISPER_DEVICE_INDEX`. Total concurrent capacity ≈ `WHISPER_NUM_WORKERS × (GPUs in WHISPER_DEVICE_INDEX)`. Re-benchmark VRAM headroom per worker on current hardware before pushing this up. |
 | `WHISPER_API_TOKEN` | *(required, no default)* | Shared-secret token required to open `/ws`, set in `.env` — see "Authentication" below. |

@@ -1,6 +1,7 @@
 import asyncio
 import os
 import secrets
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -57,6 +58,36 @@ WINDOW_SECONDS = 8          # how much trailing audio we re-transcribe each pass
 PROCESS_INTERVAL = 1.5      # seconds between partial re-transcriptions
 SILENCE_AMPLITUDE = 300     # int16 amplitude below which audio counts as silence
 SILENCE_TO_FINALIZE = 1.2   # seconds of silence before we commit a final segment
+
+
+
+def selected_gpu_names() -> list[str]:
+    """Model names of the GPUs in DEVICE_INDEX, as nvidia-smi reports them."""
+    visible = [v for v in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",") if v]
+    query = ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"]
+    if visible:
+        query += ["-i", ",".join(visible[i] for i in DEVICE_INDEX)]
+    names = subprocess.run(query, check=True, capture_output=True, text=True).stdout.splitlines()
+    return [n.strip() for n in names] if visible else [names[i].strip() for i in DEVICE_INDEX]
+
+
+# Optional allow-list of GPU models (comma-separated, matched as substrings of the
+# nvidia-smi name, e.g. "GTX 1080 Ti,RTX 2080 Ti"). With it set, the server refuses
+# to start on any other card. cluster/job.sh sets it.
+ALLOWED_GPUS = [g.strip() for g in os.environ.get("WHISPER_ALLOWED_GPUS", "").split(",") if g.strip()]
+# Pascal cards (GTX 10xx, TITAN X/Xp) have no fast float16: "auto" gives them float32.
+PASCAL_MARKERS = ("GTX 10", "TITAN X")
+if DEVICE == "cuda" and (ALLOWED_GPUS or COMPUTE_TYPE == "auto"):
+    gpu_names = selected_gpu_names()
+    for name in gpu_names:
+        if ALLOWED_GPUS and not any(allowed in name for allowed in ALLOWED_GPUS):
+            raise RuntimeError(f"GPU '{name}' is not in WHISPER_ALLOWED_GPUS ({', '.join(ALLOWED_GPUS)}).")
+    if COMPUTE_TYPE == "auto":
+        pascal = any(marker in name for name in gpu_names for marker in PASCAL_MARKERS)
+        COMPUTE_TYPE = "float32" if pascal else "float16"
+    print(f"GPU(s): {', '.join(gpu_names)}")
+elif COMPUTE_TYPE == "auto":
+    COMPUTE_TYPE = "default"
 
 print(f"Loading faster-whisper model '{MODEL_SIZE}' on {DEVICE} device_index={DEVICE_INDEX} "
       f"({COMPUTE_TYPE}), num_workers={NUM_WORKERS} per device...")
