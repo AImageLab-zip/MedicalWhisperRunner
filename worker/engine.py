@@ -9,6 +9,9 @@ from pathlib import Path
 import numpy as np
 import torch
 from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+from transformers.utils import logging
+
+logging.disable_progress_bar()
 
 REPO = "CohereLabs/cohere-transcribe-2.0"
 REVISION = "e7a14c47621a0b2f905fe22e42f601ac0e218201"

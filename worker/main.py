@@ -1,7 +1,7 @@
 """A GPU worker: calls out to the gateway, receives batches, answers with text. It opens no port.
 
-Environment: GATEWAY_URL (wss://…/internal/worker), WORKER_TOKEN, WHISPER_REV, WHISPER_ALLOWED_GPUS,
-WHISPER_SHARDS. Ends on the gateway's word, on SIGTERM (after its current batch), or after
+Environment: GATEWAY_URL (wss://…/internal/worker), WORKER_TOKEN, WHISPER_MODEL, WHISPER_REV,
+WHISPER_ALLOWED_GPUS, WHISPER_SHARDS. Ends on the gateway's word, on SIGTERM (after its current batch), or after
 GATEWAY_LOST seconds without a gateway."""
 import argparse
 import asyncio
@@ -109,7 +109,7 @@ def main() -> None:
     engine = Engine(args.weights)
     log(f"model loaded in {time.monotonic() - started:.0f} s, first call {engine.warm_up():.1f} s")
     info |= {"job": os.environ.get("SLURM_JOB_ID"), "node": os.uname().nodename,
-             "rev": os.environ.get("WHISPER_REV"), "ends": int(os.environ.get("SLURM_JOB_END_TIME") or 0)}
+             "rev": os.environ.get("WHISPER_REV"), "model": os.environ.get("WHISPER_MODEL"), "ends": int(os.environ.get("SLURM_JOB_END_TIME") or 0)}
     asyncio.run(serve(engine, info))
     log("ended")
 

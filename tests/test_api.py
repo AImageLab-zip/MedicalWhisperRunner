@@ -35,6 +35,7 @@ class Loudness:
 
 
 realtime.Voice = Loudness
+POOL = service.pools["cohere-transcribe-2.0"]
 KEY = "sk-test"
 
 
@@ -62,16 +63,16 @@ def workers(url):
     running = []
 
     def start(**options) -> FakeWorker:
-        before = len(service.dispatcher.workers)
+        before = len(POOL.workers)
         worker = FakeWorker(url.replace("http", "ws") + "/internal/worker", "worker-secret", **options)
         running.append(asyncio.run_coroutine_threadsafe(worker.run(), loop))
-        until(lambda: len(service.dispatcher.workers) > before)
+        until(lambda: len(POOL.workers) > before)
         return worker
 
     yield start
     for future in running:
         future.cancel()
-    until(lambda: not service.dispatcher.workers)
+    until(lambda: not POOL.workers)
     loop.call_soon_threadsafe(loop.stop)
 
 
@@ -358,6 +359,46 @@ def test_client_secret(url, client, workers, monkeypatch):
         live(url, browser, secret.value)
 
 
+def test_clients_take_turns(url, client, workers):
+    """A long file of one client does not hold up the short one of another."""
+    keys = Keys()
+    keys.load()
+    keys.clients["other"] = {"sha256": digest("sk-other"), "created": 0}
+    keys.save()
+    workers(delay=0.15)
+    long = threading.Thread(target=lambda: client.audio.transcriptions.create(
+        model="whisper-1", file=wav(np.tile(tone(10), 200))))
+    long.start()
+    until(lambda: POOL.files)
+    started = time.monotonic()
+    openai.OpenAI(api_key="sk-other", base_url=url + "/v1").audio.transcriptions.create(
+        model="whisper-1", file=wav(tone(20)))
+    assert time.monotonic() - started < 1 and POOL.files, "it waited for the long file"
+    long.join()
+
+
+def test_two_workers_share_a_file_by_speed(client, workers):
+    fast, slow = workers(delay=0.05), workers(delay=0.25)
+    answer = client.audio.transcriptions.create(model="whisper-1", file=wav(np.tile(tone(10), 300)))
+    assert len(fast.batches) > 2 * len(slow.batches) > 0
+    assert answer.text.count("pezzo") == sum(len(b) for w in (fast, slow) for b in w.batches)
+
+
+def test_hung_worker(client, workers, monkeypatch):
+    monkeypatch.setattr(config, "BATCH_TIMEOUT", 0.5)
+    workers(delay=60)
+    threading.Timer(0.3, workers).start()
+    assert client.audio.transcriptions.create(model="whisper-1", file=wav(tone(2))).text == "pezzo di 2.0 secondi."
+    assert "fake" in POOL.hung
+
+
+def test_full_queue(client, monkeypatch):
+    monkeypatch.setattr(config, "MAX_QUEUED_SECONDS", 5)
+    with pytest.raises(openai.RateLimitError) as caught:
+        client.audio.transcriptions.create(model="whisper-1", file=wav(tone(6)))
+    assert caught.value.response.headers["retry-after"]
+
+
 def test_live_goes_first(url, client, workers):
     """A partial does not wait behind a long file."""
     worker = workers(text=counted, delay=0.2)
@@ -372,7 +413,7 @@ def test_live_goes_first(url, client, workers):
     monkey.start()
     time.sleep(0.5)
     live(url, body)
-    assert service.dispatcher.files, "the file was done first"
+    assert POOL.files, "the file was done first"
     assert worker.batches
     monkey.join()
 

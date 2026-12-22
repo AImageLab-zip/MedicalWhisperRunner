@@ -52,23 +52,28 @@ async with AsyncOpenAI(base_url=…, api_key=…).realtime.connect(
 - `verbose_json` says `"language": "unknown"` when the request did not set it, and the segments' figures the
   model does not give (`avg_logprob`, `no_speech_prob`…) are constants.
 - Several `languages` mean automatic detection among all of the model's.
-- Limits: 100 MB and 2 hours for a file, 2 hours for a live session.
+- Limits: 100 MB and 2 hours for a file, 2 hours for a live session, 40 live sessions at once. With no worker a
+  request waits up to 5 minutes, then gets a 503; with 6 hours of audio waiting new files get a 429. Both have
+  `Retry-After`.
+- Audio waits only in the gateway's memory: if the gateway restarts, the requests under way fail and the client
+  has to send them again. If a worker dies, nothing is lost.
 
 ## How it works
 
 ```
 clients ──HTTPS──► gateway (web host, no GPU) ◄──WSS── worker  (Slurm job, a share of a GPU)
-                     │  one queue: live first   ◄──WSS── worker  (only while speech waits)
+                     │  a queue a model         ◄──WSS── worker  (only while speech waits)
                      └──SSH──► login node: sbatch, squeue
 ```
 
 - **Gateway** (`gateway/`): decodes the audio, cuts it at pauses into pieces of at most 30 seconds, and hands
-  batches of pieces to whichever worker is free. Live speech goes first.
+  batches of pieces to whichever worker is free. Live speech goes first; files take turns between clients.
 - **Workers** (`worker/`): each is a Slurm job that calls the gateway and opens no port. A batch lost with its
   worker is done again by another: the client only waits longer.
 - **Jobs** (`gateway/cluster.py`, `cluster/`): the gateway keeps one worker always there and adds more, up to
   `MAX_WORKERS`, while live speech waits over 2 seconds or files over a minute. Extra ones end after 10 idle
-  minutes. Jobs that keep dying are submitted at most 4 times in 15 minutes.
+  minutes. A job counts as dead only when Slurm says so, or no longer knows it while its worker is away: a Slurm
+  that does not answer changes nothing. Jobs that keep dying are submitted again after longer and longer waits.
 
 The gateway copies the cluster's part of this repository to the cluster and installs it there: one checkout, on
 the web host, is all there is to keep.
@@ -96,6 +101,14 @@ docker exec medical-whisper python -m gateway.keys revoke <client>
 docker exec medical-whisper python -m gateway.keys list
 ```
 
+**Look, pause, resume.** A pause ends every job and starts none until it is over:
+
+```bash
+docker exec medical-whisper python -m gateway.control status
+docker exec medical-whisper python -m gateway.control pause
+docker exec medical-whisper python -m gateway.control resume
+```
+
 **Update:** `git pull && docker compose up -d --build`. The new gateway starts workers of the new revision, and
 the old ones go on until those have taken over.
 
@@ -104,15 +117,28 @@ the old ones go on until those have taken over.
 
 ## Shards
 
-@SHARDS@
+A shard is 1 GB of a card's memory, booked and not enforced: the batch limits are what keeps a worker inside it.
+Book **6** for Cohere Transcribe 2 (`COHERE_SHARDS`). Memory PyTorch had reserved at its peak, GTX 1080 Ti, float16:
+
+| Clips in a batch | 5 s | 10 s | 30 s |
+|---|---|---|---|
+| 1 | 4.3 GiB, 0.34 s | 4.3 GiB, 0.52 s | 4.4 GiB, 1.64 s |
+| 4 | 4.4 GiB, 0.56 s | 4.4 GiB, 1.01 s | 4.7 GiB, 4.24 s |
+| 8 | 4.4 GiB, 0.92 s | 4.6 GiB, 1.72 s | 5.1 GiB, 7.13 s |
+| 16 | 4.6 GiB, 1.57 s | 4.8 GiB, 3.04 s | 5.8 GiB, 13.96 s |
+
+CUDA itself takes about 0.2 GiB more. `MAX_BATCH_SECONDS=240` excludes the last cell. Two workers of 6 shards fit on
+a card of 12: the log says when two share one.
 
 ## Develop
 
 ```bash
 uv sync --group gateway --group dev
 uv run --no-sync pytest         # the gateway with the official client; workers and Slurm are stand-ins
+tests/run_cluster.sh            # the slow ones, about jobs, side by side
 ```
 
+[docs/requirements.md](docs/requirements.md) says what the service must do and what has been tried.
 `tests/measure.py` and `tests/quality.py` run the real model, in a job: `cluster/job.sh python tests/measure.py …`.
 
 ## Licences

@@ -23,6 +23,7 @@ from .audio import RATE, quietest
 from .dispatch import Dispatcher
 from .errors import APIError
 from .formats import is_cjk, join, space
+from .settings import check_language, find_model
 from .vad import FRAME, Voice
 
 CLIENT_RATE = 24_000
@@ -45,7 +46,7 @@ def session_settings(change: dict, current: dict | None = None) -> dict:
         raise bad("Only sessions of type 'transcription' are served.", "session.type")
     new = copy.deepcopy(current) if current else {"type": "transcription", "audio": {"input": {
         "format": {"type": "audio/pcm", "rate": CLIENT_RATE}, "noise_reduction": None,
-        "transcription": {"model": config.MODEL_ID, "language": None}, "turn_detection": dict(VAD_DEFAULTS)}}}
+        "transcription": {"model": config.DEFAULT_MODEL, "language": None}, "turn_detection": dict(VAD_DEFAULTS)}}}
     if change.get("include"):
         raise bad("This model gives no log probabilities.", "session.include", "unsupported_parameter")
     audio = change.get("audio") or {}
@@ -62,12 +63,10 @@ def session_settings(change: dict, current: dict | None = None) -> dict:
         where = "session.audio.input.transcription"
         if not isinstance(asked, dict):
             raise bad("Expected an object.", where)
-        if asked.get("model") is not None and asked["model"] not in config.MODEL_ALIASES:
-            raise bad(f"The model '{asked['model']}' does not exist.", where + ".model", "model_not_found")
         if asked.get("keywords"):
             raise bad("This model takes no keywords.", where + ".keywords", "unsupported_parameter")
-        from .app import check_language
-        language = check_language(asked.get("language"), asked.get("languages") or [], where + ".language")
+        chosen = find_model(asked.get("model") or settings["transcription"]["model"], where + ".model")
+        language = check_language(chosen, asked.get("language"), asked.get("languages") or [], where + ".language")
         settings["transcription"] = {"model": asked.get("model") or settings["transcription"]["model"],
                                      "language": language}
     if "turn_detection" in given:
@@ -132,8 +131,8 @@ class Item:
 
 
 class Session:
-    def __init__(self, ws: WebSocket, dispatcher: Dispatcher, settings: dict | None) -> None:
-        self.ws, self.dispatcher = ws, dispatcher
+    def __init__(self, ws: WebSocket, pools: dict[str, Dispatcher], settings: dict | None) -> None:
+        self.ws, self.pools = ws, pools
         self.id = "sess_" + secrets.token_hex(12)
         self.settings = session_settings({}, settings)
         self.resampler = soxr.ResampleStream(CLIENT_RATE, RATE, 1, dtype="int16", quality="HQ")
@@ -295,7 +294,9 @@ class Session:
             item.partial = self.spawn(self.pass_over(item))
 
     async def ask(self, samples: np.ndarray) -> str:
-        return (await self.dispatcher.transcribe(samples, self.input["transcription"]["language"], live=True))["text"]
+        asked = self.input["transcription"]
+        pool = self.pools[find_model(asked["model"]).id]
+        return (await pool.transcribe(samples, asked["language"], live=True))["text"]
 
     async def pass_over(self, item: Item) -> None:
         """A partial pass: sends the words it and the pass before agree on."""

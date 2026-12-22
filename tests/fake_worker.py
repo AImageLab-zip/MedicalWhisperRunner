@@ -11,7 +11,8 @@ class FakeWorker:
     def __init__(self, url: str, token: str, *, delay: float = 0.02, text=None, die_on: int | None = None) -> None:
         self.url, self.token, self.delay, self.die_on = url, token, delay, die_on
         self.text = text or (lambda samples, n: f"pezzo di {n / 16000:.1f} secondi.")
-        self.info = {"job": "fake", "node": "here", "gpu": "none", "rev": "test"}
+        self.info = {"job": "fake", "node": "here", "gpu": "none", "rev": "test",
+                     "model": "cohere-transcribe-2.0"}
         self.batches: list[list[dict]] = []
 
     async def run(self) -> None:
@@ -44,4 +45,12 @@ if __name__ == "__main__":      # as a job of the fake Slurm of test_cluster.py
     import os
     worker = FakeWorker(os.environ["GATEWAY_URL"], os.environ["WORKER_TOKEN"], delay=0.5)
     worker.info |= {"job": os.environ["SLURM_JOB_ID"], "rev": os.environ["WHISPER_REV"]}
-    asyncio.run(worker.run())
+
+    async def forever() -> None:
+        while True:
+            try:
+                await worker.run()
+                return              # told to end
+            except (OSError, websockets.WebSocketException):
+                await asyncio.sleep(0.3)
+    asyncio.run(forever())

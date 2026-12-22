@@ -18,11 +18,13 @@ from .dispatch import Dispatcher
 from .errors import APIError
 from .keys import Keys
 from .realtime import Session, session_settings
+from .settings import check_language, find_model
 
 # Uploads stay in memory: Starlette would write those over 1 MB to a temporary file.
 MultiPartParser.spool_max_size = config.MAX_UPLOAD_BYTES + 2**20
 
-dispatcher = Dispatcher()
+pools = {name: Dispatcher(model) for name, model in config.MODELS.items()}
+supervisor = cluster.Supervisor(pools)
 keys = Keys()
 live_sessions: set[Session] = set()
 STARTED = int(time.time())
@@ -30,7 +32,7 @@ STARTED = int(time.time())
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    tasks = [asyncio.create_task(dispatcher.watch()), asyncio.create_task(cluster.supervise(dispatcher))]
+    tasks = [asyncio.create_task(supervisor.run()), *(asyncio.create_task(pool.watch()) for pool in pools.values())]
     yield
     for task in tasks:
         task.cancel()
@@ -78,41 +80,23 @@ def authorize(request: Request) -> str:
 
 
 def model_object(name: str) -> dict:
-    return {"id": name, "object": "model", "created": STARTED, "owned_by": "cohere"}
+    return {"id": name, "object": "model", "created": STARTED, "owned_by": config.MODEL_NAMES[name].owner}
 
 
 @app.get("/v1/models")
 async def models(request: Request):
     authorize(request)
-    return {"object": "list", "data": [model_object(config.MODEL_ID), model_object("whisper-1")]}
+    return {"object": "list", "data": [model_object(name) for name in config.MODEL_NAMES]}
 
 
 @app.get("/v1/models/{name:path}")
 async def model(name: str, request: Request):
     authorize(request)
-    return model_object(check_model(name))
-
-
-def check_model(name) -> str:
-    if name not in config.MODEL_ALIASES:
-        raise APIError(404, f"The model '{name}' does not exist. Use '{config.MODEL_ID}' or its alias 'whisper-1'.",
-                       param="model", code="model_not_found")
-    return name
+    find_model(name)
+    return model_object(name)
 
 
 # --- files ----------------------------------------------------------------------
-
-
-def check_language(one, many=(), param: str = "language") -> str | None:
-    """The code to give the model; None lets it tell. Several possible languages are left to it."""
-    if one and many:
-        raise APIError(400, "Send 'language' or 'languages', not both.", param="languages")
-    codes = [one] if one else list(many)
-    for code in codes:
-        if not isinstance(code, str) or code.lower() not in config.LANGUAGES:
-            raise APIError(400, f"Language '{code}' is not supported. Supported: {', '.join(sorted(config.LANGUAGES))}.",
-                           param=param, code="unsupported_language")
-    return codes[0].lower() if len(codes) == 1 else None
 
 
 async def read_form(request: Request) -> dict[str, list]:
@@ -145,13 +129,14 @@ async def read_form(request: Request) -> dict[str, list]:
 
 @app.post("/v1/audio/transcriptions")
 async def transcriptions(request: Request):
-    authorize(request)
+    client = authorize(request)
     fields = await read_form(request)
 
     def one(name: str, default=None):
         return fields.get(name, [default])[-1]
 
-    check_model(one("model"))
+    chosen = find_model(one("model"))
+    dispatcher = pools[chosen.id]
     upload = one("file")
     if not hasattr(upload, "read"):
         raise APIError(400, "The audio file is missing.", param="file")
@@ -173,7 +158,7 @@ async def transcriptions(request: Request):
     stream = str(one("stream", "false")).lower() == "true"
     if stream and response_format not in ("json", "text"):
         raise APIError(400, "Streaming needs response_format 'json' or 'text'.", param="stream")
-    language = check_language(one("language"), fields.get("languages", []))
+    language = check_language(chosen, one("language"), fields.get("languages", []))
 
     samples = await asyncio.to_thread(audio.decode, await upload.read())
     await upload.close()
@@ -182,7 +167,8 @@ async def transcriptions(request: Request):
                        code="rate_limit_exceeded")
     timed = response_format in ("srt", "vtt", "verbose_json")
     pieces = await asyncio.to_thread(audio.split, samples)
-    tasks = [asyncio.create_task(dispatcher.transcribe(piece, language, words=timed)) for _, piece in pieces]
+    tasks = [asyncio.create_task(dispatcher.transcribe(piece, language, words=timed, client=client))
+             for _, piece in pieces]
 
     if stream:
         return StreamingResponse(events(tasks), media_type="text/event-stream",
@@ -277,8 +263,10 @@ async def realtime(ws: WebSocket):
             raise APIError(401, UNAUTHORIZED, code="invalid_api_key")
         if ws.query_params.get("intent") != "transcription":
             raise APIError(400, "Only transcription sessions are served: add ?intent=transcription.", param="intent")
-        if ws.query_params.get("model"):
-            check_model(ws.query_params["model"])
+        if asked := ws.query_params.get("model"):
+            settings = session_settings({"audio": {"input": {"transcription": {
+                "language": settings and settings["audio"]["input"]["transcription"]["language"],
+                "model": find_model(asked).id}}}}, settings)
         if len(live_sessions) >= config.MAX_LIVE_SESSIONS:
             raise APIError(429, "Too many live sessions. Try again later.", type="rate_limit_error",
                            code="rate_limit_exceeded")
@@ -286,7 +274,7 @@ async def realtime(ws: WebSocket):
         await ws.send_denial_response(error.response())
         return
     await ws.accept(subprotocol="realtime" if "realtime" in offered else None)
-    session = Session(ws, dispatcher, settings)
+    session = Session(ws, pools, settings)
     live_sessions.add(session)
     try:
         await session.run()
@@ -303,25 +291,51 @@ async def worker(ws: WebSocket):
         await ws.close(1008)
         return
     await ws.accept()
-    member = None
+    pool = member = None
     try:
-        member = dispatcher.join(ws, json.loads(await asyncio.wait_for(ws.receive_text(), 30)))
+        info = json.loads(await asyncio.wait_for(ws.receive_text(), 30))
+        pool = pools[info["model"]]
+        member = pool.join(ws, info)
         while True:
             reply = json.loads(await ws.receive_text())
             if member.reply is not None and not member.reply.done():
                 member.reply.set_result(reply)
-    except (WebSocketDisconnect, RuntimeError, ValueError, TimeoutError):
+    except (WebSocketDisconnect, RuntimeError, ValueError, KeyError, TimeoutError):
         pass
     finally:
         if member is not None:
-            dispatcher.leave(member)
-            dispatcher.pump()
+            pool.leave(member)
 
 
 @app.get("/healthz")
 async def healthz():
-    """200 while at least one worker is connected. Public: no names, no text."""
-    ready = [w for w in dispatcher.workers if not w.stopping]
-    body = {"status": "ok" if ready else "no worker", "workers": len(ready), "live_sessions": len(live_sessions),
-            "queued_audio_seconds": round(dispatcher.queued_seconds()), "cluster": cluster.state["summary"]}
-    return JSONResponse(body, 200 if ready else 503)
+    """200 while live speech can be transcribed. Public: it says nothing else."""
+    ready = any(not w.stopping for w in pools[config.DEFAULT_MODEL].workers)
+    return JSONResponse({"status": "ok" if ready else "unavailable"}, 200 if ready else 503)
+
+
+@app.get("/internal/status")
+async def status(request: Request):
+    """For whoever runs the service (gateway/control.py): figures, never audio nor text."""
+    if not config.WORKER_TOKEN or not secrets.compare_digest(bearer(request), config.WORKER_TOKEN):
+        raise APIError(401, UNAUTHORIZED, code="invalid_api_key")
+    now = time.monotonic()
+    return {
+        "paused": config.PAUSED.exists(), "cluster_error": supervisor.error,
+        "cluster_checked_s_ago": supervisor.checked and round(time.time() - supervisor.checked),
+        "live_sessions": len(live_sessions),
+        "models": {name: {
+            "state": supervisor.report.get(name, {}).get("state"),
+            "reason": supervisor.report.get(name, {}).get("reason"),
+            "next_try_s": supervisor.report.get(name, {}).get("next_try_s"),
+            "jobs": supervisor.report.get(name, {}).get("jobs", {}),
+            "waiting": {"live": len(pool.live), "files": len(pool.waiting_files()),
+                        "audio_seconds": round(pool.queued_seconds()),
+                        "expected_wait_s": [round(s, 1) for s in pool.expected_wait()]},
+            "pieces_done_again": pool.retried,
+            "workers": [{
+                "job": w.job, "node": w.info.get("node"), "gpu": w.info.get("gpu"), "gpu_id": w.info.get("gpu_id"),
+                "batch": len(w.batch or ()), "stopping": w.stopping, "connected_s": round(now - w.connected),
+                "pieces": w.clips, "audio_seconds": round(w.audio_seconds), "busy_s": round(w.busy_seconds, 1),
+                "audio_per_busy_s": round(w.audio_seconds / w.busy_seconds, 1) if w.busy_seconds else None,
+            } for w in pool.workers]} for name, pool in pools.items()}}
