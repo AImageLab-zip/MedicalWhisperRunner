@@ -1,72 +1,53 @@
 #!/bin/bash
-# Slurm batch script for the transcription backend. Submitted by
-# cluster/whisperctl.py, which sets the job name, the GPU type and --chdir (the
-# directory gateway.py copies the code to). Not meant to be run by hand.
+# What runs on the compute nodes. Submitted by cluster/ctl.py from the login node:
 #
-# The compute nodes have no curl, git or CA bundle: everything comes from that
-# directory (bin/uv included) or is fetched by uv and huggingface_hub, which
-# carry their own certificates.
+#   job.sh install           the Python environment and the model (CPU only, first start or update)
+#   job.sh worker            one GPU worker
+#   job.sh python <args>     anything else in the same environment (measurements)
+#
+# The nodes have no curl, git or CA bundle, and the account's home is small: everything lives under
+# WHISPER_BASE (on /work).
 set -euo pipefail
-
-RUN=run
-mkdir -p "$RUN"
-phase() { echo "$1" > "$RUN/phase-$SLURM_JOB_ID"; echo "==> $1"; }
-
-set -a; [[ -f .env ]] && source .env; set +a
-
-export UV_PYTHON_INSTALL_DIR="$PWD/.uv-python"
-export UV_PROJECT_ENVIRONMENT="$PWD/.venv"
-UV="$PWD/bin/uv"
-
-phase "installing the Python environment"
-"$UV" sync --locked --no-dev --extra gpu --python 3.12
-
-MODEL="${WHISPER_MODEL:-models/medical-whisper-large-v3-ct2}"
-if [[ "$MODEL" == models/medical-whisper-large-v3-ct2 && ! -f "$MODEL/model.bin" ]]; then
-  phase "downloading and converting the model (first start only, several minutes)"
-  # Throwaway environment and cache on the node's local disk: torch is several GB
-  # and is needed only for this conversion.
-  TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
-  HF_DIR="$TMP/hf"
-  UV_PROJECT_ENVIRONMENT="$TMP/venv" UV_CACHE_DIR="$TMP/uv-cache" \
-    "$UV" sync --locked --no-dev --extra convert --python 3.12
-  export HF_HOME="$TMP/hf-home"
-  # No system CA bundle here: use certifi's, and plain HTTPS downloads (the xet
-  # downloader only reads the system store).
-  export SSL_CERT_FILE=$("$TMP/venv/bin/python" -c 'import certifi; print(certifi.where())')
-  export HF_HUB_DISABLE_XET=1
-  "$TMP/venv/bin/python" - "$HF_DIR" <<'PY'
-import sys
-from huggingface_hub import snapshot_download
-from transformers import WhisperTokenizerFast
-snapshot_download("Na0s/Medical-Whisper-Large-v3", local_dir=sys.argv[1])
-# that repo ships slow-tokenizer files only; faster-whisper needs tokenizer.json
-WhisperTokenizerFast.from_pretrained(sys.argv[1]).save_pretrained(sys.argv[1])
-PY
-  mkdir -p models
-  "$TMP/venv/bin/ct2-transformers-converter" --model "$HF_DIR" \
-    --output_dir "$MODEL.partial" --copy_files tokenizer.json preprocessor_config.json \
-    --quantization float16 --force
-  mv "$MODEL.partial" "$MODEL"
-  rm -rf "$TMP"; trap - EXIT
+umask 077
+BASE=${WHISPER_BASE:?}
+CODE=${WHISPER_CODE:?}
+cd "$CODE"
+# One environment for each set of the worker's own dependencies: the gateway's do not matter here.
+LOCK=$(HOME=$BASE/home UV_CACHE_DIR=$BASE/uv-cache "$BASE/bin/uv" export --quiet --frozen --only-group worker | grep -v '^#' | sha256sum | cut -c1-12)
+ENVIRONMENT=$BASE/env-$LOCK
+WEIGHTS=$BASE/weights/cohere-transcribe-2.0
+export HOME=$BASE/home UV_CACHE_DIR=$BASE/uv-cache UV_PYTHON_INSTALL_DIR=$BASE/python
+export UV_PYTHON_PREFERENCE=only-managed UV_PROJECT_ENVIRONMENT=$ENVIRONMENT UV_NO_PROGRESS=1
+export PYTHONUNBUFFERED=1 HF_HUB_DISABLE_TELEMETRY=1 HF_HUB_DISABLE_PROGRESS_BARS=1
+export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-2}
+mkdir -p "$HOME"
+if [ -x "$ENVIRONMENT/bin/python" ]; then
+    SSL_CERT_FILE=$("$ENVIRONMENT/bin/python" -m certifi 2>/dev/null) && export SSL_CERT_FILE
 fi
 
-# CTranslate2 needs cuBLAS and cuDNN; the node image has only the driver.
-NVIDIA_LIBS="$UV_PROJECT_ENVIRONMENT/lib/python3.12/site-packages/nvidia"
-export LD_LIBRARY_PATH="$NVIDIA_LIBS/cublas/lib:$NVIDIA_LIBS/cudnn/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-
-# Slurm hands this job exactly one GPU, visible as device 0.
-export WHISPER_DEVICE=cuda WHISPER_DEVICE_INDEX=0 WHISPER_STATUS_PORT=0
-export WHISPER_COMPUTE="${WHISPER_COMPUTE:-auto}"
-# Checked by server.py against the real card before the model is loaded.
-export WHISPER_ALLOWED_GPUS="GTX 1080 Ti,RTX 2080 Ti"
-
-# All jobs on a node share its network namespace: take whatever port is free.
-PORT=$("$UV_PROJECT_ENVIRONMENT/bin/python" -c 'import socket; s=socket.socket(); s.bind(("",0)); print(s.getsockname()[1])')
-HOST=$(hostname -I | awk '{print $1}')
-echo "{\"host\": \"$HOST\", \"port\": $PORT}" > "$RUN/endpoint-$SLURM_JOB_ID.tmp"
-mv "$RUN/endpoint-$SLURM_JOB_ID.tmp" "$RUN/endpoint-$SLURM_JOB_ID"
-
-phase "loading the model"
-# No access log: the request line of /ws carries the token.
-exec "$UV_PROJECT_ENVIRONMENT/bin/uvicorn" server:app --host 0.0.0.0 --port "$PORT" --no-access-log
+mode=$1
+shift
+case $mode in
+    install)
+        "$BASE/bin/uv" sync --locked --only-group worker --python 3.12 --compile-bytecode
+        SSL_CERT_FILE=$("$ENVIRONMENT/bin/python" -m certifi)
+        export SSL_CERT_FILE HF_HOME=$BASE/hf-cache
+        # The xet downloader reads only the system's certificates, which the nodes lack.
+        export HF_HUB_DISABLE_XET=1
+        [ -f "$WEIGHTS/complete" ] || "$ENVIRONMENT/bin/python" -m worker.download "$WEIGHTS"
+        touch "$CODE/installed"
+        echo "installed"
+        ;;
+    worker)
+        set -a
+        . ./worker.env
+        set +a
+        export HF_HUB_OFFLINE=1 WHISPER_REV=${CODE##*/}
+        exec "$ENVIRONMENT/bin/python" -m worker.main --weights "$WEIGHTS"
+        ;;
+    python)
+        export HF_HUB_OFFLINE=1 WHISPER_WEIGHTS=$WEIGHTS
+        exec "$ENVIRONMENT/bin/python" "$@"
+        ;;
+    *) echo "job.sh: unknown mode $mode" >&2; exit 2 ;;
+esac

@@ -1,24 +1,22 @@
-# Image of gateway.py: the public entry point, for a web host without a GPU.
-# It also carries the cluster part of the repository (server.py, cluster/, uv),
-# which the gateway copies to the cluster at start.
+# The gateway: OpenAI's API on a web host, no GPU. It carries the cluster's part of the repository
+# (worker/, cluster/), which it copies to the cluster by itself.
 FROM python:3.12-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
-# Pinned: this same binary is what runs on the cluster nodes (glibc Linux, x86-64).
-RUN pip install --no-cache-dir uv==0.9.21
-
 WORKDIR /app
-
 COPY pyproject.toml uv.lock ./
-RUN uv sync --locked --no-install-project --no-default-groups --only-group gateway
+RUN pip install --no-cache-dir uv==0.9.21 \
+    && uv sync --locked --no-cache --only-group gateway \
+    && pip uninstall --yes --quiet uv
 
-COPY gateway.py webserver.py server.py ./
-COPY static/ ./static/
-COPY cluster/ ./cluster/
+COPY gateway/ gateway/
+COPY worker/ worker/
+COPY cluster/ cluster/
 
-ENV PATH="/app/.venv/bin:${PATH}"
+ENV PATH="/app/.venv/bin:${PATH}" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 EXPOSE 8080
-# No access log: the request line of /ws carries the token.
-CMD ["uvicorn", "gateway:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]
+# One process: the queue and the live sessions are in its memory. No access log.
+CMD ["uvicorn", "gateway.app:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log", \
+     "--ws-max-size", "16777216"]
